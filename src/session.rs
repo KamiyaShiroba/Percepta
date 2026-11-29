@@ -14,7 +14,7 @@ use crate::color::Model;
 use crate::csp::auth::Pairing;
 use crate::csp::{Rgb, Slot};
 use crate::layout::{Flexible, Home, Node, Panel};
-use crate::picker::SliderTab;
+use crate::picker::{PlaneMode, SliderTab};
 
 #[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct SavedLayout {
@@ -24,6 +24,8 @@ pub struct SavedLayout {
     pub size: Option<[i32; 2]>,
     pub wheel: Model,
     pub slider: SliderTab,
+    #[serde(default)]
+    pub plane: PlaneMode,
     /// How the panels are arranged, with sizes at 100% scale.
     #[serde(default)]
     pub dock: Option<Node>,
@@ -193,6 +195,16 @@ mod tests {
         let settings: SavedSettings = serde_json::from_str(old).unwrap();
         assert!(!settings.restore_csp);
         assert!(!settings.limit_to_srgb);
+    }
+
+    #[test]
+    fn the_plane_switches_survive_saving_and_old_layouts_load_without_them() {
+        let old = r#"{"position":[1,2],"wheel":"Hsv","slider":{"Color":"Hsv"}}"#;
+        let mut layout: SavedLayout = serde_json::from_str(old).unwrap();
+        assert_eq!(layout.plane, PlaneMode::default());
+        layout.plane = PlaneMode { strategy: crate::picker::Strategy::Weighted, lock_chroma: true };
+        let text = serde_json::to_string(&layout).unwrap();
+        assert_eq!(serde_json::from_str::<SavedLayout>(&text).unwrap().plane, layout.plane);
     }
 
     #[test]

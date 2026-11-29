@@ -18,7 +18,7 @@ use crate::csp::{Rgb, Slot};
 use crate::frame::{self, CORNER_RADIUS, DRAG_THRESHOLD, TITLE_BAR_HEIGHT, TITLE_BUTTON_WIDTH};
 use crate::i18n::tr;
 use crate::layout::{self, Axis, Drop as DockDrop, Flexible, Fold, Home, Node, Panel, DEFAULT_HEIGHTS, MODULE_TITLE_HEIGHT, PANELS};
-use crate::picker::{app_icon_pixels, switch, IconButton, Picker};
+use crate::picker::{app_icon_pixels, switch, IconButton, Picker, PlaneMode};
 use crate::platform::{self, click_csp_title_bar, pen_or_mouse_down, PaletteWindow};
 use crate::session::{HiddenPanel, SavedColors, SavedLayout, SavedSettings, SavedWindow};
 use crate::tray::{self, Tray};
@@ -112,6 +112,8 @@ const FOLD_ICONS: [&str; 4] = [
 ];
 /// The window eframe opens, which is the one that always exists, closed or not.
 const MAIN_WINDOW: u64 = 0;
+/// The window of a hidden panel that has never been in one.
+const NO_WINDOW: u64 = u64::MAX;
 /// How far a window that has no place of its own opens from the first one, in physical pixels.
 const NEW_WINDOW_OFFSET: i32 = 40;
 
@@ -480,6 +482,7 @@ impl App {
                 size: None,
                 wheel,
                 slider,
+                plane: PlaneMode::default(),
                 dock: None,
                 flexible: Flexible::Auto,
                 panels: None,
@@ -490,6 +493,7 @@ impl App {
                 settings_size: None,
             });
         picker.set_modes(layout.wheel, layout.slider);
+        picker.set_plane_mode(layout.plane);
         let (dock, floating, hidden) = saved_windows(&layout);
         let (settings_offset, settings_size) = (layout.settings_offset, layout.settings_size);
         let tray = Tray::new(&cc.egui_ctx, app_icon_pixels);
@@ -637,6 +641,7 @@ impl App {
             size: main.size,
             wheel,
             slider,
+            plane: self.picker.plane_mode(),
             dock: Some(main.node.rounded()),
             flexible: main.flexible,
             panels: None,
@@ -1094,7 +1099,10 @@ impl App {
 
     /// Every window and panel, and in front of everything else.
     fn show_all(&mut self) {
-        while let Some(hidden) = self.hidden.pop() {
+        // The plane is a tool for now and then, and only comes when asked for by name.
+        let (plane, others) = std::mem::take(&mut self.hidden).into_iter().partition(|hidden| hidden.panel == Panel::Plane);
+        self.hidden = plane;
+        for hidden in others {
             self.restore_panel(hidden);
         }
         for index in 0..self.windows.len() {
@@ -1708,6 +1716,7 @@ impl App {
             }
             Panel::Wheel => self.picker.wheel_panel(&mut child, &mut self.color),
             Panel::Sliders => self.picker.slider_panel(&mut child, &mut self.color),
+            Panel::Plane => self.picker.plane_panel(&mut child, &mut self.color),
         }
     }
 
@@ -2305,6 +2314,7 @@ pub fn panel_name(panel: Panel) -> &'static str {
         Panel::Slots => tr!("panel.colors"),
         Panel::Wheel => tr!("panel.wheel"),
         Panel::Sliders => tr!("panel.sliders"),
+        Panel::Plane => tr!("panel.plane"),
     }
 }
 
@@ -2326,11 +2336,17 @@ fn saved_windows(layout: &SavedLayout) -> (Node, Vec<SavedWindow>, Vec<HiddenPan
     let dock = layout.dock.clone().or(upgraded).unwrap_or_default();
     let mut nodes = vec![&dock];
     nodes.extend(layout.floating.iter().map(|window| &window.node));
-    let hidden: Vec<Panel> = layout.hidden.iter().map(|hidden| hidden.panel).collect();
+    let plane = HiddenPanel { panel: Panel::Plane, window: NO_WINDOW, home: layout::plane_home() };
+    let mut hidden_panels = layout.hidden.clone();
+    let placed = |panel| nodes.iter().any(|node| node.panels().contains(&panel)) || hidden_panels.iter().any(|hidden| hidden.panel == panel);
+    if !placed(Panel::Plane) {
+        hidden_panels.push(plane);
+    }
+    let hidden: Vec<Panel> = hidden_panels.iter().map(|hidden| hidden.panel).collect();
     if layout::is_complete(&nodes, &hidden) {
-        (dock, layout.floating.clone(), layout.hidden.clone())
+        (dock, layout.floating.clone(), hidden_panels)
     } else {
-        (Node::default(), Vec::new(), Vec::new())
+        (Node::default(), Vec::new(), vec![plane])
     }
 }
 
@@ -2467,6 +2483,7 @@ mod tests {
             size: None,
             wheel,
             slider,
+            plane: PlaneMode::default(),
             dock: None,
             flexible: Flexible::Auto,
             panels: Some([80, 300, 170]),
@@ -2500,12 +2517,15 @@ mod tests {
         });
         let (dock, floating, hidden) = saved_windows(&layout);
         assert_eq!(dock, Node::tabs(vec![Panel::Wheel]));
-        assert_eq!((floating.len(), hidden.len()), (1, 1));
+        // A layout from before the plane gets it hidden, to open in a window of its own.
+        assert_eq!((floating.len(), hidden.len()), (1, 2));
+        assert_eq!((hidden[1].panel, hidden[1].window), (Panel::Plane, NO_WINDOW));
 
         layout.hidden[0].panel = Panel::Wheel;
         let (dock, floating, hidden) = saved_windows(&layout);
         assert_eq!(dock, Node::default());
-        assert!(floating.is_empty() && hidden.is_empty());
+        assert!(floating.is_empty());
+        assert_eq!(hidden.iter().map(|hidden| hidden.panel).collect::<Vec<_>>(), [Panel::Plane]);
     }
 
     #[test]

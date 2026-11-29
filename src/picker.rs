@@ -10,7 +10,8 @@ use eframe::egui::{
 use serde::{Deserialize, Serialize};
 
 use crate::color::{
-    gamut_map, hls_to_rgb, hsv_to_rgb, in_srgb, nearest_on_triangle, oklch_to_rgb_unclipped,
+    gamut_map, hls_to_rgb, hsv_to_rgb, in_srgb, lab_to_rgb_unclipped, nearest_on_triangle, oklch_to_rgb_unclipped,
+    rgb_to_lab, search_srgb_chroma,
     Channels, ColorState, GamutSlice, Model,
 };
 use crate::csp::Rgb;
@@ -53,6 +54,19 @@ const HATCH_WIDTH: usize = 4;
 const INVALID_GREY: f64 = 0.62;
 const INVALID_GREY_MIX: f64 = 0.65;
 const HATCH_DARKEN: f64 = 0.72;
+const PLANE_TEXTURE_SIZE: usize = 256;
+/// Lightness resolution of the cached plane, in steps per unit.
+const PLANE_LIGHTNESS_STEPS: f64 = 1000.0;
+/// Points around the plane's sRGB edge.
+const PLANE_BOUNDARY_SAMPLES: usize = 360;
+const PLANE_RING_SEGMENTS: usize = 128;
+/// The plane's smallest side, which its panel's minimum height leaves room for.
+const PLANE_MIN_SIZE: f32 = 80.0;
+/// How close to black or white the plane's value is taken to be either.
+const PLANE_END: f64 = 0.0005;
+/// How far the ring of equal chroma stays from the cursor's centre.
+const PLANE_RING_CLEARANCE: f32 = 8.0;
+const PLANE_GUIDE: Color32 = Color32::from_rgba_premultiplied(150, 150, 150, 150);
 /// Points along the curved edge above the tip; the edge below it is straight.
 const BOUNDARY_SAMPLES: usize = 96;
 const BOUNDARY_WIDTH: f32 = 1.5;
@@ -145,6 +159,9 @@ const fn hue_channel(decimals: usize) -> Channel {
 const fn percent_channel(label: &'static str) -> Channel {
     channel(label, 1.0, 100.0, 0, 1.0, "%")
 }
+
+const PLANE_LIGHTNESS: Channel = channel("L", 1.0, 100.0, 1, 1.0, "");
+const PLANE_LUMA: Channel = channel("Y", 1.0, 100.0, 1, 1.0, "");
 
 fn channels(model: Model) -> [Channel; 3] {
     match model {
@@ -359,6 +376,278 @@ fn angle_to_hue(offset: Vec2) -> f64 {
     (offset.y.atan2(offset.x).to_degrees() - HUE_OFFSET_DEGREES).rem_euclid(360.0) as f64
 }
 
+/// Luma weights, as Rec. 601 has them and converting a picture to grey commonly uses.
+const LUMA_WEIGHTS: Channels = [0.299, 0.587, 0.114];
+/// The weighted plane's edge, just past the largest distance from grey that sRGB reaches there.
+const WEIGHTED_MAX_RADIUS: f64 = 0.55;
+/// OKLCH's hue for sRGB red, to turn the weighted plane so that its hues sit where the
+/// perceptual one has them.
+const RED_OKLCH_HUE: f64 = 29.23;
+
+/// Luma and the two colour differences of YCbCr, without the offsets of an encoding.
+fn to_ycbcr(rgb: Channels) -> (f64, f64, f64) {
+    let luma = LUMA_WEIGHTS[0] * rgb[0] + LUMA_WEIGHTS[1] * rgb[1] + LUMA_WEIGHTS[2] * rgb[2];
+    (luma, (rgb[2] - luma) / (2.0 * (1.0 - LUMA_WEIGHTS[2])), (rgb[0] - luma) / (2.0 * (1.0 - LUMA_WEIGHTS[0])))
+}
+
+fn from_ycbcr(luma: f64, cb: f64, cr: f64) -> Channels {
+    let red = luma + 2.0 * (1.0 - LUMA_WEIGHTS[0]) * cr;
+    let blue = luma + 2.0 * (1.0 - LUMA_WEIGHTS[2]) * cb;
+    let green = (luma - LUMA_WEIGHTS[0] * red - LUMA_WEIGHTS[2] * blue) / LUMA_WEIGHTS[1];
+    [red, green, blue]
+}
+
+/// How far towards `cb` and `cr` the colours of that luma stay within sRGB, as a multiple of
+/// them. Each channel runs in a straight line from grey; the first to leave 0..=1 sets it.
+fn weighted_reach(luma: f64, cb: f64, cr: f64) -> f64 {
+    let luma = luma.clamp(0.0, 1.0);
+    let reach = from_ycbcr(luma, cb, cr).iter().fold(f64::INFINITY, |reach, &channel| {
+        let step = channel - luma;
+        if step > 0.0 {
+            reach.min((1.0 - luma) / step)
+        } else if step < 0.0 {
+            reach.min(-luma / step)
+        } else {
+            reach
+        }
+    });
+    reach.max(0.0)
+}
+
+/// The colour of that luma in the direction of `cb` and `cr`, pulled towards grey as far as it
+/// takes to stay within sRGB.
+fn from_ycbcr_within(luma: f64, cb: f64, cr: f64) -> Channels {
+    let luma = luma.clamp(0.0, 1.0);
+    let reach = weighted_reach(luma, cb, cr).min(1.0);
+    from_ycbcr(luma, cb, cr).map(|channel| (luma + (channel - luma) * reach).clamp(0.0, 1.0))
+}
+
+/// How far to turn the weighted plane, in radians on screen.
+fn weighted_turn() -> f32 {
+    let (_, cb, cr) = to_ycbcr([1.0, 0.0, 0.0]);
+    hue_to_angle(RED_OKLCH_HUE) - (cr as f32).atan2(cb as f32)
+}
+
+fn screen_to_weighted(offset: Vec2) -> (f64, f64) {
+    let (sin, cos) = (-weighted_turn()).sin_cos();
+    let turned = vec2(offset.x * cos - offset.y * sin, offset.x * sin + offset.y * cos);
+    (turned.x as f64 * WEIGHTED_MAX_RADIUS, turned.y as f64 * WEIGHTED_MAX_RADIUS)
+}
+
+fn weighted_to_screen(cb: f64, cr: f64) -> Vec2 {
+    let (sin, cos) = weighted_turn().sin_cos();
+    let (x, y) = ((cb / WEIGHTED_MAX_RADIUS) as f32, (cr / WEIGHTED_MAX_RADIUS) as f32);
+    vec2(x * cos - y * sin, x * sin + y * cos)
+}
+
+/// The CIELAB plane's edge, just past the largest a*b* chroma that sRGB reaches, blue's.
+const LAB_MAX_RADIUS: f64 = 135.0;
+/// Steps of the search for the sRGB edge along a direction in CIELAB.
+const LAB_SEARCH_STEPS: u32 = 24;
+
+/// How far to turn the CIELAB plane, in radians on screen, to put red where OKLCH has it.
+fn lab_turn() -> f32 {
+    let [_, a, b] = rgb_to_lab([1.0, 0.0, 0.0]);
+    hue_to_angle(RED_OKLCH_HUE) - (b as f32).atan2(a as f32)
+}
+
+fn screen_to_lab(offset: Vec2) -> (f64, f64) {
+    let (sin, cos) = (-lab_turn()).sin_cos();
+    let turned = vec2(offset.x * cos - offset.y * sin, offset.x * sin + offset.y * cos);
+    (turned.x as f64 * LAB_MAX_RADIUS, turned.y as f64 * LAB_MAX_RADIUS)
+}
+
+fn lab_to_screen(a: f64, b: f64) -> Vec2 {
+    let (sin, cos) = lab_turn().sin_cos();
+    let (x, y) = ((a / LAB_MAX_RADIUS) as f32, (b / LAB_MAX_RADIUS) as f32);
+    vec2(x * cos - y * sin, x * sin + y * cos)
+}
+
+/// How far towards `a` and `b`, up to all the way, the colours of that L* (as 0..=1) stay
+/// within sRGB.
+fn lab_reach(value: f64, a: f64, b: f64) -> f64 {
+    let lightness = value.clamp(0.0, 1.0) * 100.0;
+    let inside = |t: f64| in_srgb(lab_to_rgb_unclipped([lightness, a * t, b * t]));
+    if inside(1.0) {
+        return 1.0;
+    }
+    let (mut low, mut high) = (0.0, 1.0);
+    for _ in 0..LAB_SEARCH_STEPS {
+        let middle = (low + high) / 2.0;
+        if inside(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// The colour of that L* in the direction of `a` and `b`, pulled towards grey as far as it
+/// takes to stay within sRGB.
+fn lab_within(value: f64, a: f64, b: f64) -> Channels {
+    let reach = lab_reach(value, a, b);
+    lab_to_rgb_unclipped([value.clamp(0.0, 1.0) * 100.0, a * reach, b * reach]).map(|channel| channel.clamp(0.0, 1.0))
+}
+
+/// What the plane holds still: OKLCH lightness, L* as 0..=1, or luma.
+fn plane_value(strategy: Strategy, color: &ColorState) -> f64 {
+    match strategy {
+        Strategy::Perceptual => color.coords(Model::Oklch)[0],
+        Strategy::Standard => rgb_to_lab(color.coords(Model::Rgb))[0] / 100.0,
+        Strategy::Weighted => to_ycbcr(color.coords(Model::Rgb)).0,
+    }
+}
+
+/// Where the colour is on the plane, with the edge at a length of 1.
+fn plane_position(strategy: Strategy, color: &ColorState) -> Vec2 {
+    match strategy {
+        Strategy::Perceptual => {
+            let [_, chroma, hue] = color.coords(Model::Oklch);
+            let angle = hue_to_angle(hue);
+            vec2(angle.cos(), angle.sin()) * (chroma / OKLCH_MAX_CHROMA) as f32
+        }
+        Strategy::Standard => {
+            let [_, a, b] = rgb_to_lab(color.coords(Model::Rgb));
+            lab_to_screen(a, b)
+        }
+        Strategy::Weighted => {
+            let (_, cb, cr) = to_ycbcr(color.coords(Model::Rgb));
+            weighted_to_screen(cb, cr)
+        }
+    }
+}
+
+/// Whether a drag is over, as seen from the window `here`, whose pointer is `down` or not. Only
+/// the window that the press began in can say so: in the others the pointer is always up.
+fn drag_ended(pressed_in: &mut Option<egui::ViewportId>, here: egui::ViewportId, down: bool) -> bool {
+    if down {
+        pressed_in.get_or_insert(here);
+        return false;
+    }
+    if pressed_in.is_none_or(|pressed| pressed == here) {
+        *pressed_in = None;
+        return true;
+    }
+    false
+}
+
+/// The plane's sRGB edge at one value, going round from the right, with its edge at 1.
+fn plane_boundary(strategy: Strategy, value: f64) -> Vec<Vec2> {
+    // Black and white are all there is at either end. The gamut test's tolerance would
+    // otherwise let in a sliver of colour around them.
+    if value <= PLANE_END || value >= 1.0 - PLANE_END {
+        return vec![Vec2::ZERO; PLANE_BOUNDARY_SAMPLES];
+    }
+    (0..PLANE_BOUNDARY_SAMPLES)
+        .map(|sample| {
+            let angle = sample as f32 / PLANE_BOUNDARY_SAMPLES as f32 * std::f32::consts::TAU;
+            let direction = vec2(angle.cos(), angle.sin());
+            let reach = match strategy {
+                Strategy::Perceptual => {
+                    (search_srgb_chroma(value, angle_to_hue(direction)) / OKLCH_MAX_CHROMA) as f32
+                }
+                Strategy::Standard => {
+                    let (a, b) = screen_to_lab(direction);
+                    lab_reach(value, a, b) as f32
+                }
+                Strategy::Weighted => {
+                    let (cb, cr) = screen_to_weighted(direction);
+                    weighted_reach(value, cb, cr) as f32
+                }
+            };
+            direction * reach.min(1.0)
+        })
+        .collect()
+}
+
+/// How far the edge is in this direction, between the samples on either side.
+fn boundary_radius(boundary: &[Vec2], direction: Vec2) -> f32 {
+    if boundary.is_empty() {
+        return 1.0;
+    }
+    let turn = direction.y.atan2(direction.x).rem_euclid(std::f32::consts::TAU);
+    let position = turn / std::f32::consts::TAU * boundary.len() as f32;
+    let index = position.floor() as usize % boundary.len();
+    let next = (index + 1) % boundary.len();
+    let fraction = position.fract();
+    boundary[index].length() * (1.0 - fraction) + boundary[next].length() * fraction
+}
+
+/// The point itself if it is inside the edge, or else the nearest point on the edge, so that a
+/// pointer outside slides along it and reaches its corners, as on the OKLCH square.
+fn nearest_within(boundary: &[Vec2], point: Vec2) -> Vec2 {
+    if boundary.is_empty() || point.length() <= boundary_radius(boundary, point) {
+        return point;
+    }
+    let mut best = Vec2::ZERO;
+    let mut best_distance = f32::INFINITY;
+    for (index, &from) in boundary.iter().enumerate() {
+        let to = boundary[(index + 1) % boundary.len()];
+        let along = to - from;
+        let t = if along.length_sq() > 0.0 { ((point - from).dot(along) / along.length_sq()).clamp(0.0, 1.0) } else { 0.0 };
+        let candidate = from + along * t;
+        let distance = (candidate - point).length_sq();
+        if distance < best_distance {
+            best_distance = distance;
+            best = candidate;
+        }
+    }
+    best
+}
+
+/// The colour at a point of the plane of one value, with its edge at 1. It may lie outside sRGB.
+fn plane_rgb(strategy: Strategy, value: f64, point: Vec2) -> Channels {
+    match strategy {
+        Strategy::Perceptual => {
+            let hue = if point.length() > f32::EPSILON { angle_to_hue(point) } else { 0.0 };
+            oklch_to_rgb_unclipped([value, point.length() as f64 * OKLCH_MAX_CHROMA, hue])
+        }
+        Strategy::Standard => {
+            let (a, b) = screen_to_lab(point);
+            lab_to_rgb_unclipped([value * 100.0, a, b])
+        }
+        Strategy::Weighted => {
+            let (cb, cr) = screen_to_weighted(point);
+            from_ycbcr(value, cb, cr)
+        }
+    }
+}
+
+/// RGBA pixels of the plane of one value. Outside sRGB each direction repeats the colour on its
+/// edge, as the OKLCH square does along its rows. When that area cannot be picked, it is greyed
+/// and hatched.
+fn plane_pixels(strategy: Strategy, value: f64, size: usize, boundary: &[Vec2], hatched: bool) -> Vec<u8> {
+    let edge: Vec<Channels> = boundary
+        .iter()
+        .map(|&point| plane_rgb(strategy, value, point).map(|channel| channel.clamp(0.0, 1.0)))
+        .collect();
+    let mut pixels = Vec::with_capacity(size * size * 4);
+    let middle = (size as f32 - 1.0) / 2.0;
+    for row in 0..size {
+        for column in 0..size {
+            let offset = vec2(column as f32 - middle, row as f32 - middle) / middle;
+            let rgb = plane_rgb(strategy, value, offset);
+            let inside = offset.length() <= boundary_radius(boundary, offset) && in_srgb(rgb);
+            let rgb = if inside || edge.is_empty() {
+                rgb.map(|channel| channel.clamp(0.0, 1.0))
+            } else {
+                let turn = offset.y.atan2(offset.x).rem_euclid(std::f32::consts::TAU);
+                let index = (turn / std::f32::consts::TAU * edge.len() as f32).round() as usize % edge.len();
+                let colour = edge[index];
+                if hatched {
+                    let shade = if (column + row) % HATCH_PERIOD < HATCH_WIDTH { HATCH_DARKEN } else { 1.0 };
+                    colour.map(|c| (c + (INVALID_GREY - c) * INVALID_GREY_MIX) * shade)
+                } else {
+                    colour
+                }
+            };
+            pixels.extend_from_slice(&to_color32(rgb).to_array());
+        }
+    }
+    pixels
+}
+
 /// RGBA pixels of the app's icon: a hue ring, thick enough to read at small sizes.
 pub fn app_icon_pixels(size: usize) -> Vec<u8> {
     ring_pixels(Model::Oklch, size, ICON_RING_INNER)
@@ -503,6 +792,8 @@ pub struct Picker {
     /// to sRGB can lower the chroma on the way through some hues, so each step of the
     /// drag aims for this.
     hue_target_chroma: Option<f64>,
+    /// The window that the pointer was pressed in, while it is down.
+    pressed_in: Option<egui::ViewportId>,
     /// RGB and hue-based wheels share a ring texture; OKLCH has its own.
     rainbow_ring: Option<TextureHandle>,
     oklch_ring: Option<TextureHandle>,
@@ -510,6 +801,40 @@ pub struct Picker {
     square_key: Option<(Model, i64, bool)>,
     /// See `boundary_points`.
     boundary: Vec<[f32; 2]>,
+    /// What the plane counts as lightness.
+    strategy: Strategy,
+    /// On the plane, keeps the distance from grey and changes only the hue.
+    lock_chroma: bool,
+    plane_texture: Option<TextureHandle>,
+    plane_key: Option<(Strategy, i64, bool)>,
+    /// The colour differences a lightness drag on the standard or weighted plane started from,
+    /// which it keeps as far as it can.
+    weighted_target: Option<(f64, f64)>,
+    /// The sRGB edge of the plane's current value, as points around it with its edge at 1.
+    plane_boundary: Vec<Vec2>,
+    /// The distance from grey a locked drag on the plane began at, with its edge at 1.
+    plane_target: Option<f32>,
+}
+
+/// Which colours count as equally light, for hiding one colour among others.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+pub enum Strategy {
+    #[default]
+    /// OKLCH lightness, which follows how light the eye finds a colour.
+    Perceptual,
+    /// CIELAB's L*, the long-standing measure that colour tools and standards share.
+    Standard,
+    /// Luma, R, G and B weighted and added, as converting a picture to grey does. Its colours
+    /// of one value lie on a flat slice of the RGB cube, around the YCbCr plane.
+    Weighted,
+}
+
+/// The plane's switches, which outlive the app.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PlaneMode {
+    pub strategy: Strategy,
+    pub lock_chroma: bool,
 }
 
 impl Default for Picker {
@@ -522,11 +847,19 @@ impl Default for Picker {
             cmyk_rgb: None,
             wheel_drag: None,
             hue_target_chroma: None,
+            pressed_in: None,
             rainbow_ring: None,
             oklch_ring: None,
             square: None,
             square_key: None,
             boundary: Vec::new(),
+            strategy: Strategy::Perceptual,
+            lock_chroma: false,
+            plane_texture: None,
+            plane_key: None,
+            weighted_target: None,
+            plane_boundary: Vec::new(),
+            plane_target: None,
         }
     }
 }
@@ -534,6 +867,15 @@ impl Default for Picker {
 impl Picker {
     pub fn modes(&self) -> (Model, SliderTab) {
         (self.wheel_model, self.slider_tab)
+    }
+
+    pub fn plane_mode(&self) -> PlaneMode {
+        PlaneMode { strategy: self.strategy, lock_chroma: self.lock_chroma }
+    }
+
+    pub fn set_plane_mode(&mut self, mode: PlaneMode) {
+        self.strategy = mode.strategy;
+        self.lock_chroma = mode.lock_chroma;
     }
 
     pub fn set_modes(&mut self, wheel: Model, slider: SliderTab) {
@@ -678,9 +1020,14 @@ impl Picker {
         self.cmyk_rgb = None;
     }
 
+    /// Lets go of what a drag aims for once it ends. The panels may be in different windows, each
+    /// with its own pointer, so only the window that the press is in can end it.
     fn end_hue_drag_on_release(&mut self, ui: &egui::Ui) {
-        if !ui.input(|i| i.pointer.any_down()) {
+        let down = ui.input(|i| i.pointer.any_down());
+        if drag_ended(&mut self.pressed_in, ui.ctx().viewport_id(), down) {
             self.hue_target_chroma = None;
+            self.weighted_target = None;
+            self.plane_target = None;
         }
     }
 
@@ -803,6 +1150,200 @@ impl Picker {
             painter.circle_stroke(point, 7.5, Stroke::new(2.0, GAMUT_MAPPED_RING));
         }
         changed
+    }
+
+    /// The hiding plane: every colour that is as light as the current one, by `strategy`, with
+    /// the hues around the centre the way the wheel has them and grey in the middle. Its
+    /// slider changes that lightness. Returns whether the user changed the colour.
+    pub fn plane_panel(&mut self, ui: &mut egui::Ui, color: &mut ColorState) -> bool {
+        self.end_hue_drag_on_release(ui);
+        ui.horizontal(|ui| {
+            tighten_tabs(ui);
+            for (strategy, name, hint) in [
+                (Strategy::Perceptual, tr!("plane.perceptual"), tr!("plane.perceptual_hint")),
+                (Strategy::Standard, tr!("plane.standard"), tr!("plane.standard_hint")),
+                (Strategy::Weighted, tr!("plane.weighted"), tr!("plane.weighted_hint")),
+            ] {
+                ui.selectable_value(&mut self.strategy, strategy, name).on_hover_text(hint);
+            }
+        });
+        ui.add_space(TAB_BOTTOM_GAP);
+        let below = SLIDER_HEIGHT + READOUT_ROOM * 2.0;
+        let size = ui.available_width().min(ui.available_height() - below).max(PLANE_MIN_SIZE);
+        let mut changed = ui.vertical_centered(|ui| self.plane(ui, color, size)).inner;
+        ui.scope(|ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            changed |= self.plane_slider(ui, color);
+        });
+        ui.horizontal(|ui| {
+            if self.strategy == Strategy::Perceptual {
+                changed |= limit_switch(ui, color, "sRGB");
+            }
+            switch(ui, &mut self.lock_chroma, tr!("plane.lock")).on_hover_text(tr!("plane.lock_hint"));
+        });
+        ui.horizontal(|ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let [lightness, chroma, hue] = color.coords(Model::Oklch);
+                let parts = match self.strategy {
+                    Strategy::Perceptual => value_parts(Model::Oklch, [lightness, chroma, hue]),
+                    Strategy::Standard => {
+                        let [lightness, a, b] = rgb_to_lab(color.coords(Model::Rgb));
+                        let hue = b.atan2(a).to_degrees().rem_euclid(360.0);
+                        [("L", format!("{lightness:.1}")), ("C", format!("{:.1}", a.hypot(b))), ("H", format!("{hue:.0}"))]
+                    }
+                    Strategy::Weighted => {
+                        let (luma, cb, cr) = to_ycbcr(color.coords(Model::Rgb));
+                        [("Y", format!("{:.1}", luma * 100.0)), ("C", format!("{:.3}", cb.hypot(cr))), ("H", format!("{hue:.0}"))]
+                    }
+                };
+                value_readout(ui, &parts);
+            });
+        });
+        changed
+    }
+
+    fn plane(&mut self, ui: &mut egui::Ui, color: &mut ColorState, size: f32) -> bool {
+        let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), Sense::click_and_drag());
+        let center = rect.center();
+        let half = size / 2.0 - RING_MARGIN;
+        let value = plane_value(self.strategy, color);
+        // Perceptual colours may lie outside sRGB unless limited; the others are made of RGB.
+        let bounded = self.strategy != Strategy::Perceptual || color.limit_to_srgb;
+        let texture = self.plane_texture(ui.ctx(), value, bounded);
+
+        let mut changed = false;
+        if let Some(pointer) = response.interact_pointer_pos().filter(|_| response.is_pointer_button_down_on()) {
+            let offset = (pointer - center) / half;
+            let current = plane_position(self.strategy, color);
+            let target = if self.lock_chroma {
+                // Aims for the distance the drag began at, as the wheel's ring does for chroma,
+                // so passing a hue that cannot reach it does not lose it.
+                let reach = *self.plane_target.get_or_insert(current.length());
+                let direction = if offset.length() > f32::EPSILON { offset.normalized() } else { current.normalized() };
+                let limit = if bounded { boundary_radius(&self.plane_boundary, direction) } else { 1.0 };
+                direction * reach.min(limit)
+            } else if bounded {
+                nearest_within(&self.plane_boundary, offset)
+            } else {
+                offset * offset.length().min(1.0) / offset.length().max(f32::EPSILON)
+            };
+            match self.strategy {
+                Strategy::Perceptual => {
+                    let hue = if target.length() > f32::EPSILON { angle_to_hue(target) } else { color.coords(Model::Oklch)[2] };
+                    color.set(Model::Oklch, [value, target.length() as f64 * OKLCH_MAX_CHROMA, hue]);
+                }
+                Strategy::Standard => {
+                    let (a, b) = screen_to_lab(target);
+                    color.set(Model::Rgb, lab_within(value, a, b));
+                }
+                Strategy::Weighted => {
+                    let (cb, cr) = screen_to_weighted(target);
+                    color.set(Model::Rgb, from_ycbcr_within(value, cb, cr));
+                }
+            }
+            changed = true;
+        }
+
+        let painter = ui.painter_at(rect);
+        let area = Rect::from_center_size(center, Vec2::splat(half * 2.0));
+        let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+        painter.image(texture, area, whole, Color32::WHITE);
+        painter.rect_stroke(area, 0.0, ui.visuals().widgets.noninteractive.bg_stroke, egui::StrokeKind::Outside);
+
+        // The sRGB edge, drawn like the OKLCH square's.
+        if self.plane_boundary.iter().any(|point| point.length() > 0.0) {
+            let edge: Vec<Pos2> = self.plane_boundary.iter().map(|&point| center + point * half).collect();
+            for (width, stroke) in [
+                (BOUNDARY_HALO_WIDTH, Color32::from_black_alpha(90)),
+                (BOUNDARY_WIDTH, Color32::WHITE),
+            ] {
+                painter.add(Shape::closed_line(edge.clone(), Stroke::new(width, stroke)));
+            }
+        }
+
+        let at = plane_position(self.strategy, color) * half;
+        let point = center + at;
+        // The colours as far from grey, which a locked drag moves along: the distance it aims
+        // for while dragging, kept out of the cursor's way.
+        let ring = self.plane_target.filter(|_| self.lock_chroma).map_or(at.length(), |reach| reach * half);
+        if ring > 1.0 {
+            // Starts where the cursor is, so that the gap around it falls between the two ends.
+            let start = at.y.atan2(at.x);
+            let mut run: Vec<Pos2> = Vec::new();
+            for step in 0..=PLANE_RING_SEGMENTS {
+                let angle = start + step as f32 / PLANE_RING_SEGMENTS as f32 * std::f32::consts::TAU;
+                let spot = center + vec2(angle.cos(), angle.sin()) * ring;
+                if spot.distance(point) > PLANE_RING_CLEARANCE {
+                    run.push(spot);
+                } else if run.len() > 1 {
+                    painter.add(Shape::line(std::mem::take(&mut run), Stroke::new(1.0, PLANE_GUIDE)));
+                } else {
+                    run.clear();
+                }
+            }
+            if run.len() > 1 {
+                painter.add(Shape::line(run, Stroke::new(1.0, PLANE_GUIDE)));
+            }
+        }
+        painter.circle_filled(center, 1.5, PLANE_GUIDE);
+        draw_cursor(&painter, point);
+        if color.gamut_mapped && self.strategy == Strategy::Perceptual {
+            painter.circle_stroke(point, 9.0, Stroke::new(1.0, Color32::BLACK));
+            painter.circle_stroke(point, 7.5, Stroke::new(2.0, GAMUT_MAPPED_RING));
+        }
+        changed
+    }
+
+    /// The lightness slider under the plane. Moving it keeps the hue and, as far as the gamut
+    /// allows, how far the colour is from grey.
+    fn plane_slider(&mut self, ui: &mut egui::Ui, color: &mut ColorState) -> bool {
+        match self.strategy {
+            Strategy::Perceptual => {
+                let [lightness, chroma, hue] = color.coords(Model::Oklch);
+                let keep = self.hue_target_chroma.unwrap_or(chroma);
+                let limited = color.limit_to_srgb;
+                let target = move |value: f64| {
+                    let chroma = if limited { keep.min(GamutSlice::new(hue).max_chroma(value)) } else { keep };
+                    [value, chroma, hue]
+                };
+                let sample = |value| display_rgb(Model::Oklch, target(value));
+                let Some(value) = slider_row(ui, &PLANE_LIGHTNESS, lightness, sample) else { return false };
+                self.hue_target_chroma.get_or_insert(chroma);
+                color.set(Model::Oklch, target(value));
+            }
+            Strategy::Standard => {
+                let [lightness, a, b] = rgb_to_lab(color.coords(Model::Rgb));
+                let (keep_a, keep_b) = self.weighted_target.unwrap_or((a, b));
+                let sample = |value| (lab_within(value, keep_a, keep_b), true);
+                let Some(value) = slider_row(ui, &PLANE_LIGHTNESS, lightness / 100.0, sample) else { return false };
+                self.weighted_target.get_or_insert((a, b));
+                color.set(Model::Rgb, lab_within(value, keep_a, keep_b));
+            }
+            Strategy::Weighted => {
+                let (luma, cb, cr) = to_ycbcr(color.coords(Model::Rgb));
+                let (keep_cb, keep_cr) = self.weighted_target.unwrap_or((cb, cr));
+                let sample = |value| (from_ycbcr_within(value, keep_cb, keep_cr), true);
+                let Some(value) = slider_row(ui, &PLANE_LUMA, luma, sample) else { return false };
+                self.weighted_target.get_or_insert((cb, cr));
+                color.set(Model::Rgb, from_ycbcr_within(value, keep_cb, keep_cr));
+            }
+        }
+        true
+    }
+
+    fn plane_texture(&mut self, ctx: &egui::Context, value: f64, hatched: bool) -> egui::TextureId {
+        let key = (self.strategy, (value * PLANE_LIGHTNESS_STEPS).round() as i64, hatched);
+        if self.plane_key != Some(key) || self.plane_texture.is_none() {
+            self.plane_key = Some(key);
+            self.plane_boundary = plane_boundary(self.strategy, value);
+            let pixels = plane_pixels(self.strategy, value, PLANE_TEXTURE_SIZE, &self.plane_boundary, hatched);
+            let image = ColorImage::from_rgba_unmultiplied([PLANE_TEXTURE_SIZE; 2], &pixels);
+            match &mut self.plane_texture {
+                Some(texture) => texture.set(image, TextureOptions::LINEAR),
+                None => self.plane_texture = Some(ctx.load_texture("lightness plane", image, TextureOptions::LINEAR)),
+            }
+        }
+        self.plane_texture.as_ref().map_or(egui::TextureId::default(), TextureHandle::id)
     }
 
     fn ring_texture(&mut self, ctx: &egui::Context, model: Model) -> egui::TextureId {
@@ -1223,6 +1764,88 @@ mod tests {
         assert_eq!(alpha(size / 2, size / 2), 0, "centre hole");
         assert_eq!(alpha(size / 2, size / 2 - 10), 255, "gear body");
         assert!(image.pixels.iter().all(|p| p.a() == 0 || p.r() == p.a()), "must be white to tint");
+    }
+
+    #[test]
+    fn the_weighted_plane_keeps_luma_and_stays_within_srgb() {
+        let rgb = [0.8, 0.3, 0.1];
+        let (luma, cb, cr) = to_ycbcr(rgb);
+        let back = from_ycbcr(luma, cb, cr);
+        assert!(rgb.iter().zip(back).all(|(a, b)| (a - b).abs() < 1e-9));
+        // Far beyond the gamut, towards blue: pulled back to the edge, as light as before.
+        let edge = from_ycbcr_within(0.5, 0.5, -0.1);
+        assert!(edge.iter().all(|c| (0.0..=1.0).contains(c)));
+        assert!((to_ycbcr(edge).0 - 0.5).abs() < 1e-9);
+        assert!(edge.iter().any(|&c| c <= 1e-9 || c >= 1.0 - 1e-9));
+        // The turn puts red where the perceptual plane has it.
+        let (_, cb, cr) = to_ycbcr([1.0, 0.0, 0.0]);
+        let angle = hue_to_angle(RED_OKLCH_HUE);
+        let red = weighted_to_screen(cb, cr).normalized();
+        assert!((red - vec2(angle.cos(), angle.sin())).length() < 1e-4);
+        let (back_cb, back_cr) = screen_to_weighted(weighted_to_screen(cb, cr));
+        assert!((back_cb - cb).abs() < 1e-6 && (back_cr - cr).abs() < 1e-6);
+    }
+
+    #[test]
+    fn a_pointer_outside_the_plane_lands_on_its_nearest_edge_and_reaches_its_corners() {
+        let boundary = plane_boundary(Strategy::Weighted, 0.5);
+        let inside = vec2(0.05, 0.02);
+        assert_eq!(nearest_within(&boundary, inside), inside);
+        // Far out past each corner, the result is that corner.
+        let corner = *boundary.iter().max_by(|a, b| a.length().total_cmp(&b.length())).unwrap();
+        let landed = nearest_within(&boundary, corner * 3.0);
+        assert!((landed - corner).length() < 0.02, "{landed:?} {corner:?}");
+        // What it lands on is a colour of that luma within sRGB.
+        let (cb, cr) = screen_to_weighted(landed);
+        let rgb = from_ycbcr_within(0.5, cb, cr);
+        assert!((to_ycbcr(rgb).0 - 0.5).abs() < 1e-9);
+        assert!(boundary_radius(&boundary, landed.normalized()) >= landed.length() - 1e-3);
+    }
+
+    #[test]
+    fn a_drag_in_one_window_is_not_ended_by_the_others() {
+        let (main, floating) = (egui::ViewportId::ROOT, egui::ViewportId::from_hash_of("floating"));
+        let mut pressed = None;
+        // Each frame the main window's panels come first, where the pointer is up.
+        assert!(drag_ended(&mut pressed, main, false));
+        assert!(!drag_ended(&mut pressed, floating, true));
+        for _ in 0..3 {
+            assert!(!drag_ended(&mut pressed, main, false));
+            assert!(!drag_ended(&mut pressed, floating, true));
+        }
+        // Released where it began.
+        assert!(!drag_ended(&mut pressed, main, false));
+        assert!(drag_ended(&mut pressed, floating, false));
+        assert_eq!(pressed, None);
+        assert!(drag_ended(&mut pressed, main, false));
+    }
+
+    #[test]
+    fn the_plane_is_a_point_at_black_and_white() {
+        for strategy in [Strategy::Perceptual, Strategy::Standard, Strategy::Weighted] {
+            for value in [0.0, 1.0] {
+                assert!(plane_boundary(strategy, value).iter().all(|point| *point == Vec2::ZERO), "{strategy:?} {value}");
+            }
+            assert!(plane_boundary(strategy, 0.5).iter().any(|point| point.length() > 0.1), "{strategy:?}");
+        }
+    }
+
+    #[test]
+    fn the_standard_plane_keeps_l_star_and_stays_within_srgb() {
+        let rgb = [0.8, 0.3, 0.1];
+        let lab = rgb_to_lab(rgb);
+        let back = lab_to_rgb_unclipped(lab);
+        assert!(rgb.iter().zip(back).all(|(a, b)| (a - b).abs() < 1e-6), "{back:?}");
+        // White and a well-known value: sRGB red is about L* 53.2, a* 80.1, b* 67.2.
+        assert!((rgb_to_lab([1.0; 3])[0] - 100.0).abs() < 1e-3);
+        let red = rgb_to_lab([1.0, 0.0, 0.0]);
+        assert!((red[0] - 53.24).abs() < 0.05 && (red[1] - 80.09).abs() < 0.05 && (red[2] - 67.20).abs() < 0.05, "{red:?}");
+        // Far beyond the gamut: pulled back to the edge, as light as before.
+        let edge = lab_within(0.5, 0.0, -200.0);
+        assert!(edge.iter().all(|c| (0.0..=1.0).contains(c)));
+        assert!((rgb_to_lab(edge)[0] - 50.0).abs() < 0.05);
+        let (a, b) = screen_to_lab(lab_to_screen(30.0, -20.0));
+        assert!((a - 30.0).abs() < 1e-3 && (b + 20.0).abs() < 1e-3);
     }
 
     #[test]

@@ -94,6 +94,38 @@ fn to_gamma(c: f64) -> f64 {
     }
 }
 
+/// CIELAB's divide between its cube-root and linear parts.
+const LAB_DELTA: f64 = 6.0 / 29.0;
+/// D65 white, which sRGB is defined against.
+const LAB_WHITE: Channels = [0.95047, 1.0, 1.08883];
+
+/// CIELAB under D65: `[L* 0..=100, a*, b*]`.
+pub fn rgb_to_lab(rgb: Channels) -> Channels {
+    let [r, g, b] = rgb.map(to_linear);
+    let xyz = [
+        0.4124564 * r + 0.3575761 * g + 0.1804375 * b,
+        0.2126729 * r + 0.7151522 * g + 0.0721750 * b,
+        0.0193339 * r + 0.1191920 * g + 0.9503041 * b,
+    ];
+    let f = |t: f64| if t > LAB_DELTA.powi(3) { t.cbrt() } else { t / (3.0 * LAB_DELTA * LAB_DELTA) + 4.0 / 29.0 };
+    let [fx, fy, fz] = [0, 1, 2].map(|axis| f(xyz[axis] / LAB_WHITE[axis]));
+    [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+}
+
+/// May return channels outside 0..=1 for colours beyond the sRGB gamut.
+pub fn lab_to_rgb_unclipped([lightness, a, b]: Channels) -> Channels {
+    let fy = (lightness + 16.0) / 116.0;
+    let finv = |t: f64| if t > LAB_DELTA { t.powi(3) } else { 3.0 * LAB_DELTA * LAB_DELTA * (t - 4.0 / 29.0) };
+    let [x, y, z] = [fy + a / 500.0, fy, fy - b / 200.0].map(finv);
+    let [x, y, z] = [x * LAB_WHITE[0], y * LAB_WHITE[1], z * LAB_WHITE[2]];
+    [
+        3.2404542 * x - 1.5371385 * y - 0.4985314 * z,
+        -0.9692660 * x + 1.8760108 * y + 0.0415560 * z,
+        0.0556434 * x - 0.2040259 * y + 1.0572252 * z,
+    ]
+    .map(to_gamma)
+}
+
 pub fn rgb_to_oklch(rgb: Channels) -> Channels {
     let [r, g, b] = rgb.map(to_linear);
     let l = (0.4122214708 * r + 0.5363325363 * g + 0.0514459929 * b).cbrt();
@@ -186,7 +218,8 @@ pub fn gamut_map(oklch: Channels) -> Channels {
 
 /// Bisects for the sRGB boundary. Unreliable very near black, where every small
 /// chroma rounds to "in gamut"; `GamutSlice` avoids asking it there.
-fn search_srgb_chroma(lightness: f64, hue: f64) -> f64 {
+/// The highest chroma within sRGB at this lightness and hue.
+pub fn search_srgb_chroma(lightness: f64, hue: f64) -> f64 {
     let (mut low, mut high) = (0.0, 0.5);
     while high - low > EPSILON {
         let middle = (low + high) / 2.0;

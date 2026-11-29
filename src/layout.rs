@@ -6,8 +6,8 @@ use serde::{Deserialize, Serialize};
 
 /// All of these are at 100% scale.
 ///
-/// The colour slots, the wheel and the sliders, as the order that `Node::stack` puts them in.
-pub const MIN_WIDTHS: [f32; 3] = [120.0, 170.0, 240.0];
+/// The colour slots, the wheel, the sliders and the hiding plane, as in `PANELS`.
+pub const MIN_WIDTHS: [f32; 4] = [120.0, 170.0, 240.0, 200.0];
 /// The strip above a panel or a stack of tabs, with its name, that it is dragged by.
 pub const MODULE_TITLE_HEIGHT: f32 = 20.0;
 /// The colour slots stay a row below this height.
@@ -20,9 +20,9 @@ pub const FOLDED_HEIGHT: f32 = MODULE_TITLE_HEIGHT;
 pub const FOLDED_WIDTH: f32 = 24.0;
 /// That strip's height, enough for a name and the button that unfolds it.
 const FOLDED_STRIP_MIN_HEIGHT: f32 = 60.0;
+/// As in `PANELS`, all with their title strips.
+pub const MIN_HEIGHTS: [f32; 4] = [80.0, 220.0, 170.0, 230.0];
 /// The colour slots, the wheel and the sliders, as the order that `Node::stack` puts them in.
-/// All with their title strips.
-pub const MIN_HEIGHTS: [f32; 3] = [80.0, 220.0, 170.0];
 pub const DEFAULT_HEIGHTS: [f32; 3] = [92.0, 360.0, 180.0];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -30,21 +30,26 @@ pub enum Panel {
     Slots,
     Wheel,
     Sliders,
+    /// The colours of one lightness, to hide one colour among others.
+    Plane,
 }
 
-pub const PANELS: [Panel; 3] = [Panel::Slots, Panel::Wheel, Panel::Sliders];
+pub const PANELS: [Panel; 4] = [Panel::Slots, Panel::Wheel, Panel::Sliders, Panel::Plane];
 
 impl Panel {
     fn min_size(self, axis: Axis) -> f32 {
-        match (axis, self) {
-            (Axis::Horizontal, Panel::Slots) => MIN_WIDTHS[0],
-            (Axis::Horizontal, Panel::Wheel) => MIN_WIDTHS[1],
-            (Axis::Horizontal, Panel::Sliders) => MIN_WIDTHS[2],
-            (Axis::Vertical, Panel::Slots) => MIN_HEIGHTS[0],
-            (Axis::Vertical, Panel::Wheel) => MIN_HEIGHTS[1],
-            (Axis::Vertical, Panel::Sliders) => MIN_HEIGHTS[2],
+        let index = PANELS.iter().position(|&panel| panel == self).unwrap_or(0);
+        match axis {
+            Axis::Horizontal => MIN_WIDTHS[index],
+            Axis::Vertical => MIN_HEIGHTS[index],
         }
     }
+}
+
+/// Where the plane starts out: hidden, with nothing to go back to, so that it first opens in a
+/// window of its own. A layout from before it existed gets it the same way.
+pub fn plane_home() -> Home {
+    Home { beside: Panel::Plane, drop: Drop::Tab(0), size: None }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -661,6 +666,9 @@ pub fn drag_line(children: &mut [Child], axis: Axis, line: usize, delta: f32, fl
 mod tests {
     use super::*;
 
+    /// The panels that the stacks and nested layouts here are made of.
+    const CLASSIC: [Panel; 3] = [Panel::Slots, Panel::Wheel, Panel::Sliders];
+
     /// What most of these are about doesn't depend on which module takes the room.
     const SLIDERS: Flexible = Flexible::Panel(Panel::Sliders);
 
@@ -749,7 +757,7 @@ mod tests {
 
     #[test]
     fn removing_a_tab_keeps_the_stack_and_a_valid_active_tab() {
-        let mut node = Node::Tabs { panels: PANELS.to_vec(), active: 2, fold: None };
+        let mut node = Node::Tabs { panels: CLASSIC.to_vec(), active: 2, fold: None };
         node.lift(Panel::Sliders);
         assert_eq!(node, Node::Tabs { panels: vec![Panel::Slots, Panel::Wheel], active: 1, fold: None });
         node.lift(Panel::Slots);
@@ -763,7 +771,7 @@ mod tests {
         let mut tabbed = node.clone();
         tabbed.dock(Panel::Slots, Drop::Tab(usize::MAX), vec![Panel::Wheel]);
         assert_eq!(tabbed.panels(), [Panel::Slots, Panel::Wheel, Panel::Sliders]);
-        assert!(is_complete(&[&tabbed], &[]));
+        assert!(is_complete(&[&tabbed], &[Panel::Plane]));
         assert_eq!(heights(&tabbed), [92.0, 228.0]);
 
         let mut above = node.clone();
@@ -782,7 +790,7 @@ mod tests {
     fn a_tab_lands_where_it_was_aimed_and_becomes_the_active_one() {
         let mut node = Node::tabs(vec![Panel::Slots, Panel::Sliders]);
         node.dock(Panel::Slots, Drop::Tab(1), vec![Panel::Wheel]);
-        assert_eq!(node, Node::Tabs { panels: PANELS.to_vec(), active: 1, fold: None });
+        assert_eq!(node, Node::Tabs { panels: CLASSIC.to_vec(), active: 1, fold: None });
 
         let mut first = Node::tabs(vec![Panel::Wheel]);
         first.dock(Panel::Wheel, Drop::Tab(0), vec![Panel::Slots]);
@@ -1070,8 +1078,8 @@ mod tests {
 
     #[test]
     fn every_panel_must_appear_exactly_once_among_the_windows() {
-        assert!(is_complete(&[&Node::default()], &[]));
-        assert!(is_complete(&[&nested()], &[]));
+        assert!(is_complete(&[&Node::default()], &[Panel::Plane]));
+        assert!(is_complete(&[&nested()], &[Panel::Plane]));
         let tabs = |panels: &[Panel]| Node::Tabs { panels: panels.to_vec(), active: 0, fold: None };
         assert!(is_complete(&[&tabs(&PANELS)], &[]));
         assert!(!is_complete(&[&tabs(&[Panel::Wheel, Panel::Wheel, Panel::Slots])], &[]));
@@ -1079,13 +1087,13 @@ mod tests {
         assert!(!is_complete(&[&Node::Split { axis: Axis::Vertical, children: Vec::new() }], &[]));
 
         let (wheel, rest) = (tabs(&[Panel::Wheel]), tabs(&[Panel::Slots]));
-        assert!(is_complete(&[&wheel, &rest], &[Panel::Sliders]));
+        assert!(is_complete(&[&wheel, &rest], &[Panel::Sliders, Panel::Plane]));
         assert!(!is_complete(&[&wheel, &rest], &[Panel::Wheel]));
     }
 
     #[test]
     fn a_hidden_panel_comes_back_to_the_very_same_arrangement() {
-        for panel in PANELS {
+        for panel in CLASSIC {
             let start = Node::stack([92.0, 360.0, 228.0]);
             let mut node = start.clone();
             let (home, _) = node.hide(panel).unwrap();
@@ -1103,6 +1111,7 @@ mod tests {
             Panel::Slots => 92.0,
             Panel::Wheel => 360.0,
             Panel::Sliders => 228.0,
+            Panel::Plane => unreachable!(),
         }
     }
 
@@ -1120,7 +1129,7 @@ mod tests {
 
     #[test]
     fn a_hidden_panel_comes_back_to_a_nested_arrangement_too() {
-        for panel in PANELS {
+        for panel in CLASSIC {
             let start = nested();
             let mut node = start.clone();
             let (home, freed) = node.hide(panel).unwrap();
@@ -1132,17 +1141,17 @@ mod tests {
 
     #[test]
     fn a_hidden_tab_returns_to_its_place_and_the_last_panel_cannot_be_hidden() {
-        let start = Node::Tabs { panels: PANELS.to_vec(), active: 1, fold: None };
+        let start = Node::Tabs { panels: CLASSIC.to_vec(), active: 1, fold: None };
         let mut node = start.clone();
         let (home, freed) = node.hide(Panel::Wheel).unwrap();
         assert_eq!((home.size, freed), (None, [0.0, 0.0]));
         node.restore(Panel::Wheel, home, [380.0, 360.0]);
         assert_eq!(node, start);
 
-        let mut first = Node::tabs(PANELS.to_vec());
+        let mut first = Node::tabs(CLASSIC.to_vec());
         let (home, _) = first.hide(Panel::Slots).unwrap();
         first.restore(Panel::Slots, home, [380.0, 360.0]);
-        assert_eq!(first.panels(), PANELS);
+        assert_eq!(first.panels(), CLASSIC);
 
         assert_eq!(Node::tabs(vec![Panel::Wheel]).hide(Panel::Wheel), None);
     }
